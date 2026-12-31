@@ -100,8 +100,8 @@ jobs:
     timeout-minutes: 10
     # Configure the npm trusted publisher on all five packages:
     # GitHub Actions / canyon-project / covsnap / release.yml / npm / allow npm publish.
-    # For packages that do not exist yet, add the short-lived, 2FA-bypassing
-    # granular NPM_BOOTSTRAP_TOKEN secret to this environment for the first release only.
+    # For the first publish, the organization Actions secret NODE_AUTH_TOKEN
+    # must be available to this repository and allowed to create the scoped packages.
     environment: npm
     permissions:
       contents: read
@@ -122,7 +122,7 @@ jobs:
       - name: Publish native packages, then the launcher
         shell: bash
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_BOOTSTRAP_TOKEN }}
+          NODE_AUTH_TOKEN: ${{ secrets.NODE_AUTH_TOKEN }}
         run: |
           if [[ -n "$NODE_AUTH_TOKEN" ]]; then
             export NPM_CONFIG_USERCONFIG="$RUNNER_TEMP/covsnap-npmrc"
