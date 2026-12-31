@@ -1,0 +1,167 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  RUSTUP_TOOLCHAIN: stable
+  CARGO_TERM_COLOR: always
+
+jobs:
+  prepare:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    outputs:
+      platforms: ${{ steps.versions.outputs.platforms }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - run: rustup toolchain install stable --profile minimal
+      - name: Verify release versions
+        id: versions
+        shell: bash
+        run: |
+          platforms="$(node npm/package.mjs validate "$GITHUB_REF_NAME")"
+          printf 'platforms=%s\n' "$platforms" >> "$GITHUB_OUTPUT"
+      - run: cargo test --locked --all-targets --all-features
+      - run: node npm/package.mjs main "$RUNNER_TEMP/npm-main"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: npm-main
+          path: ${{ runner.temp }}/npm-main/*.tgz
+          if-no-files-found: error
+
+  build:
+    needs: prepare
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.prepare.outputs.platforms) }}
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: npm-main
+          path: ${{ runner.temp }}/npm-main
+      - name: Build native binary
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup target add "$TARGET"
+          # The Ubuntu 22.04 runner images supply the Linux glibc 2.35 baseline.
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            export MACOSX_DEPLOYMENT_TARGET=11.0
+          fi
+          cargo build --locked --release --target "$TARGET" --bin covsnap
+      - name: Pack standalone and npm assets and smoke-test the installed CLI
+        shell: bash
+        run: |
+          binary="target/$TARGET/release/covsnap"
+          out="$RUNNER_TEMP/assets"
+          tarball="$(node npm/package.mjs platform "$TARGET" "$binary" "$out")"
+          install -m 755 "$binary" "$out/covsnap"
+          cp LICENSE "$out/LICENSE"
+          tar -czf "$out/covsnap-$TARGET.tar.gz" -C "$out" covsnap LICENSE
+          node npm/smoke.mjs "$RUNNER_TEMP"/npm-main/*.tgz "$tarball"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: native-${{ matrix.target }}
+          path: |
+            ${{ runner.temp }}/assets/*.tgz
+            ${{ runner.temp }}/assets/*.tar.gz
+          if-no-files-found: error
+
+  publish-npm:
+    needs: build
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    # Configure the npm trusted publisher on all five packages:
+    # GitHub Actions / canyon-project / covsnap / release.yml / npm / allow npm publish.
+    # For packages that do not exist yet, add the short-lived, 2FA-bypassing
+    # granular NPM_BOOTSTRAP_TOKEN secret to this environment for the first release only.
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          check-latest: true
+          package-manager-cache: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          path: ${{ runner.temp }}/publish
+          merge-multiple: true
+      - name: Publish native packages, then the launcher
+        shell: bash
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_BOOTSTRAP_TOKEN }}
+        run: |
+          if [[ -n "$NODE_AUTH_TOKEN" ]]; then
+            export NPM_CONFIG_USERCONFIG="$RUNNER_TEMP/covsnap-npmrc"
+            umask 077
+            # Keep the token itself in the step environment instead of writing it to disk.
+            printf '%s\n' '//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}' > "$NPM_CONFIG_USERCONFIG"
+          fi
+          node npm/publish.mjs "$RUNNER_TEMP/publish"
+
+  github-release:
+    needs: publish-npm
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          path: ${{ runner.temp }}/release
+          pattern: native-*
+          merge-multiple: true
+      - name: Publish GitHub Release and checksums
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cd "$RUNNER_TEMP/release"
+          assets=(covsnap-{aarch64-apple-darwin,x86_64-apple-darwin,aarch64-unknown-linux-gnu,x86_64-unknown-linux-gnu}.tar.gz)
+          sha256sum "${assets[@]}" > SHA256SUMS
+          if draft="$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft)"; then
+            if [[ "$draft" != false ]]; then
+              printf 'A draft for %s already exists; inspect it before retrying.\n' "$GITHUB_REF_NAME" >&2
+              exit 1
+            fi
+            downloaded="$(mktemp -d)"
+            gh release download "$GITHUB_REF_NAME" --dir "$downloaded" --pattern SHA256SUMS --pattern 'covsnap-*.tar.gz'
+            cmp SHA256SUMS "$downloaded/SHA256SUMS"
+            (cd "$downloaded" && sha256sum --check SHA256SUMS)
+          else
+            gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes "${assets[@]}" SHA256SUMS
+          fi

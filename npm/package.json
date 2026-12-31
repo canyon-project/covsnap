@@ -1,0 +1,27 @@
+{
+  "name": "@canyonjs/covsnap",
+  "version": "0.1.0",
+  "description": "Collect coverage snapshots from running apps over HTTP",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/canyon-project/covsnap.git"
+  },
+  "bin": {
+    "covsnap": "bin/covsnap.cjs"
+  },
+  "files": ["bin/covsnap.cjs"],
+  "engines": {
+    "node": ">=18"
+  },
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  },
+  "optionalDependencies": {
+    "@canyonjs/covsnap-darwin-arm64": "0.1.0",
+    "@canyonjs/covsnap-darwin-x64": "0.1.0",
+    "@canyonjs/covsnap-linux-arm64": "0.1.0",
+    "@canyonjs/covsnap-linux-x64": "0.1.0"
+  }
+}
